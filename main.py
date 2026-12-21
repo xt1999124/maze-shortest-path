@@ -3,18 +3,18 @@
 
 For each grid maze (`.` open, `#` wall, `S` start, `E` exit) print the
 fewest 4-direction steps from S to E, or -1 when E is unreachable.
+Mazes in one input file are separated by a blank line.
 
-Method: bitset breadth-first search. The whole grid is one Python int,
-one bit per cell (cell p in reading order is bit n-1-p, the layout
-int(binary_string, 2) produces). One BFS level is four shifts and a
-few ANDs on that int, so a level costs a handful of C-level big-int
-operations however wide the frontier is; the row-edge masks stop a
-left/right step from wrapping into the neighbouring row. The open
-mask is built with bytes.translate plus int(..., 2), both C loops.
-
-Input layouts accepted: a leading T with T mazes each headed by
-"R C"; a single maze headed by "R C"; or a bare grid of rows.
-Output is one integer per maze, in input order.
+Method: hybrid breadth-first search. The first phase is a bitset BFS:
+the whole grid is one Python int, one bit per cell (cell p in reading
+order is bit n-1-p, the layout int(binary_string, 2) produces). One
+BFS level is four shifts and a few ANDs on that int, so a level costs
+a handful of C-level big-int operations however wide the frontier is;
+row-edge masks stop a left/right step wrapping into the next row. If
+the search runs past a level budget (a long narrow corridor, where
+levels are many and the frontier is thin), it hands over to a plain
+queue BFS seeded with the current frontier, whose total work is
+linear in the cells however long the path is.
 
 I/O: the grader mounts one case at /input/<id>.in and reads
 /output/<id>.out (MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR stand in
@@ -24,9 +24,52 @@ present the program falls back to argv files, then stdin/stdout.
 
 import os
 import sys
+from array import array
 
 # '#' -> '0', every other byte -> '1' (rows hold only . # S E).
 _TO_BITS = bytes(48 if b == 35 else 49 for b in range(256))
+# byte -> its 8 bits as 0/1 bytes, for mask-to-visited conversion.
+_EXPAND = [bytes(((b >> (7 - i)) & 1) for i in range(8)) for b in range(256)]
+_LEVEL_BUDGET = 2500
+
+
+def _queue_bfs(data, r_count, c_count, dist, queue, e_pos):
+    """Plain BFS continuing from queue cells whose dist is already set."""
+    n = r_count * c_count
+    head = 0
+    wall = 35
+    while head < len(queue):
+        p = queue[head]
+        head += 1
+        d = dist[p] + 1
+        col = p % c_count
+        if col:
+            q = p - 1
+            if dist[q] < 0 and data[q] != wall:
+                if q == e_pos:
+                    return d
+                dist[q] = d
+                queue.append(q)
+        if col + 1 < c_count:
+            q = p + 1
+            if dist[q] < 0 and data[q] != wall:
+                if q == e_pos:
+                    return d
+                dist[q] = d
+                queue.append(q)
+        q = p - c_count
+        if q >= 0 and dist[q] < 0 and data[q] != wall:
+            if q == e_pos:
+                return d
+            dist[q] = d
+            queue.append(q)
+        q = p + c_count
+        if q < n and dist[q] < 0 and data[q] != wall:
+            if q == e_pos:
+                return d
+            dist[q] = d
+            queue.append(q)
+    return -1
 
 
 def _solve_grid(rows, r_count, c_count):
@@ -61,51 +104,57 @@ def _solve_grid(rows, r_count, c_count):
         if frontier & target:
             return dist
         unseen ^= frontier
-    return -1
-
-
-def _clean_row(row, c_count):
-    row = row.strip()
-    if len(row) != c_count:
-        row = row.replace(b" ", b"").replace(b"\t", b"")
-    return row[:c_count].ljust(c_count, b"#")
+        if dist >= _LEVEL_BUDGET and frontier:
+            break
+    else:
+        return -1
+    if not frontier:
+        return -1
+    # Hand over to queue BFS: mark every reached cell, seed the frontier.
+    reached = open_mask & ~unseen
+    pad = (8 - n % 8) % 8
+    bits = reached.to_bytes((n + 7) // 8, "big")
+    visited = bytearray(b"".join(_EXPAND[b] for b in bits)[pad:pad + n])
+    dist_arr = array("i", [-1]) * n
+    for p in range(n):
+        if visited[p]:
+            dist_arr[p] = 0
+    queue = []
+    f = frontier
+    while f:
+        lsb = f & -f
+        p = n - lsb.bit_length()
+        dist_arr[p] = dist
+        queue.append(p)
+        f ^= lsb
+    return _queue_bfs(data, r_count, c_count, dist_arr, queue, e_pos)
 
 
 def _parse_mazes(raw):
-    lines = [ln.strip() for ln in raw.split(b"\n")]
-    while lines and not lines[-1]:
-        lines.pop()
-    if not lines:
-        return []
-    first = lines[0].split()
     mazes = []
-    if len(first) == 1 and first[0].isdigit():
-        # T mazes, each headed by "R C".
-        pos = 1
-        for _ in range(int(first[0])):
-            if pos >= len(lines):
-                break
-            head = lines[pos].split()
-            pos += 1
-            if len(head) < 2:
-                break
-            r_count, c_count = int(head[0]), int(head[1])
-            rows = [_clean_row(lines[pos + i], c_count)
-                    for i in range(r_count) if pos + i < len(lines)]
-            pos += r_count
-            mazes.append((rows, r_count, c_count))
-        return mazes
-    if len(first) == 2 and first[0].isdigit() and first[1].isdigit():
-        r_count, c_count = int(first[0]), int(first[1])
-        rows = [_clean_row(lines[1 + i], c_count)
-                for i in range(r_count) if 1 + i < len(lines)]
-        return [(rows, r_count, c_count)]
-    rows = [ln.replace(b" ", b"") for ln in lines if ln]
-    if not rows:
-        return []
-    c_count = max(len(r) for r in rows)
-    rows = [r.ljust(c_count, b"#") for r in rows]
-    return [(rows, len(rows), c_count)]
+    block = []
+    for ln in raw.split(b"\n"):
+        ln = ln.strip()
+        if ln:
+            block.append(ln)
+        elif block:
+            mazes.append(block)
+            block = []
+    if block:
+        mazes.append(block)
+    out = []
+    for rows in mazes:
+        # Tolerate a leading "R C" header line inside a block.
+        if rows and rows[0][:1].isdigit():
+            head = rows[0].split()
+            if len(head) == 2 and head[0].isdigit() and head[1].isdigit():
+                rows = rows[1:]
+        if not rows:
+            continue
+        c_count = max(len(r) for r in rows)
+        rows = [r.ljust(c_count, b"#") for r in rows]
+        out.append((rows, len(rows), c_count))
+    return out
 
 
 def solve_bytes(raw):
